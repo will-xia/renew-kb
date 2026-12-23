@@ -221,6 +221,7 @@ class TurnstileHarness:
         self.solvable = solvable
         self.deliver = deliver
         self.clicks = []
+        self.clicks_while_connected = 0
         self.resets = 0
         self.probe = None
 
@@ -266,6 +267,8 @@ class TurnstileHarness:
         if not self.deliver:
             return
         self.clicks.append((x, y))
+        link = getattr(self, "link", None)
+        self.clicks_while_connected += bool(link and link["up"])
         cb = self.CHECKBOX
         if self.solvable and cb["x1"] <= x <= cb["x2"] and cb["y1"] <= y <= cb["y2"]:
             self.token = "y" * 40
@@ -281,10 +284,21 @@ class TestHandleTurnstile(unittest.TestCase):
 
     def _run(self, harness, on_reload=None, cdp=None):
         sb = FakeBrowser()
+        link = {"up": True}
+        harness.link = link
+
+        def disconnect(sb):
+            link["up"] = False
+            return True
+
+        def reconnect(sb, quiet=False):
+            link["up"] = True
+
         patch_renew(
             self,
             _js=harness.js,
-            _ensure_connected=lambda sb: None,
+            _ensure_connected=reconnect,
+            _disconnect=disconnect,
             _save_artifacts=lambda sb, tag: None,
             _CALIBRATED_OFFSET=None,
             subprocess=FakeSubprocess(
@@ -320,6 +334,35 @@ class TestHandleTurnstile(unittest.TestCase):
         self._run(harness)
         self.assertIsNotNone(renew._CALIBRATED_OFFSET,
                              "取样点选在了 widget 上，顶层文档收不到事件")
+
+    def test_clicks_happen_with_driver_disconnected(self):
+        """点击和判定期间驱动必须是断开的，判定完要连回来读 token
+
+        run 51205445082: 驱动连着点了 48 次全没过，而出口 IP、坐标、
+        Chrome、代码都和首击即过的那次一样。
+        """
+        harness = TurnstileHarness(solvable=False)
+        self._run(harness)
+        self.assertTrue(harness.clicks)
+        self.assertEqual(harness.clicks_while_connected, 0,
+                         "有点击是在驱动连着的时候发出的")
+        self.assertTrue(harness.link["up"], "收尾时驱动没有连回来")
+
+    def test_js_never_runs_while_disconnected(self):
+        """断连期间读页面会打到已停的 chromedriver 上"""
+        harness = TurnstileHarness()
+        calls_offline = []
+        real_js = harness.js
+
+        def js(sb, expr):
+            if not harness.link["up"]:
+                calls_offline.append(expr[:40])
+            return real_js(sb, expr)
+
+        harness.js = js
+        ok, _ = self._run(harness)
+        self.assertTrue(ok)
+        self.assertEqual(calls_offline, [])
 
     def test_auto_pass_skips_clicking(self):
         harness = TurnstileHarness(auto_pass=True)

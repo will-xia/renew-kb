@@ -1203,7 +1203,7 @@ def _exit_ip_drift() -> str:
     return ""
 
 
-def _ensure_connected(sb):
+def _ensure_connected(sb, quiet: bool = False):
     """UC 模式断连时恢复连接。
 
     断连状态下 driver.execute_cdp_cmd 无法下发（点击验证码要用它），
@@ -1211,11 +1211,36 @@ def _ensure_connected(sb):
     """
     try:
         if hasattr(sb.driver, "is_connected") and not sb.driver.is_connected():
-            print("🔌 驱动处于断连状态，重新连接...")
+            if not quiet:
+                print("🔌 驱动处于断连状态，重新连接...")
             sb.driver.connect()
             time.sleep(0.5)
     except Exception as e:
         print(f"⚠️ 重新连接驱动失败: {e}")
+
+
+def _disconnect(sb) -> bool:
+    """断开 chromedriver 与浏览器的连接（UC 模式），返回是否真的断开了。
+
+    Turnstile 判定的那几秒里驱动必须是断开的。chromedriver 连着时，
+    浏览器里挂着一条自动化调试会话，这正是 Cloudflare 要找的特征 ——
+    SeleniumBase 自己的 uc_gui_click_captcha 也是先 disconnect、
+    再做 OS 级点击、等判定完才 reconnect。
+    run 51205445082: 出口 IP、坐标、Chrome 版本、代码都和 12-21 首击即过
+    的那次完全一致，驱动连着点了 48 次一次没过 —— 能变的只剩 Cloudflare
+    的检测，而「点击时驱动在线」是我们这边唯一还暴露着的破绽。
+    """
+    try:
+        drv = sb.driver
+        if not hasattr(drv, "disconnect"):
+            return False
+        if hasattr(drv, "is_connected") and not drv.is_connected():
+            return False
+        drv.disconnect()
+        return True
+    except Exception as e:
+        print(f"⚠️ 断开驱动失败: {e}")
+        return False
 
 
 def _page_source(sb) -> str:
@@ -1482,6 +1507,11 @@ def _xdotool_click(sb, vx, vy):
     调用方就不可能忘记 —— 之前换算靠调用方自觉，Turnstile 那条路径漏了，
     六次点击全部打在 widget 上方，日志还打得像模像样。
     """
+    return _os_click(*_viewport_to_screen(sb, vx, vy))
+
+
+def _viewport_to_screen(sb, vx, vy) -> tuple:
+    """视口坐标 → 屏幕坐标。没有实测偏移时要读页面，所以驱动得在线。"""
     if _CALIBRATED_OFFSET:
         dx, dy = _CALIBRATED_OFFSET
         x, y = int(vx + dx), int(vy + dy)
@@ -1490,7 +1520,11 @@ def _xdotool_click(sb, vx, vy):
         x, y = _to_screen_point(_wininfo(sb), vx, vy)
         source = "推算"
     print(f"   视口({vx:.0f},{vy:.0f}) → 屏幕({x},{y})（{source}偏移）")
+    return x, y
 
+
+def _os_click(x, y) -> bool:
+    """在屏幕坐标处点一下。纯 xdotool，不碰驱动 —— 断连状态下也能用。"""
     _activate_window()
     if not _xdotool("mousemove", "--sync", x, y)[0]:
         return False
@@ -1716,6 +1750,34 @@ def _reset_turnstile(sb):
         print(f"⚠️ turnstile.reset() 调用异常: {e}")
 
 
+# 点击后保持断连的秒数。12-21 那次首击即过，从点击到拿到 token 约 1.5s，
+# 留足余量让 widget 在没有驱动的环境里把判定做完，再连回来读结果。
+_TS_DETACHED_SETTLE = 5
+# 「等自动通过」阶段也断连等待，理由同上
+_TS_DETACHED_AUTO_WAIT = 10
+
+
+def _detached(sb, action, seconds: float):
+    """断开驱动 → 执行 action（只许用 xdotool，不许碰驱动）→ 等 seconds 秒 → 连回。
+
+    连回放在 finally 里: 之后读 token、reset widget、重载页面都要驱动在线，
+    哪一步漏连都会让后续调用打在已停的 chromedriver 上。
+    """
+    _disconnect(sb)
+    try:
+        result = action() if action else None
+        time.sleep(seconds)
+        return result
+    finally:
+        _ensure_connected(sb, quiet=True)
+
+
+def _detached_turnstile_click(sb, vx, vy):
+    """先在线算好屏幕坐标，再断开驱动做 OS 点击，等判定结束才连回"""
+    x, y = _viewport_to_screen(sb, vx, vy)
+    return _detached(sb, lambda: _os_click(x, y), _TS_DETACHED_SETTLE)
+
+
 def handle_turnstile(sb, on_reload=None) -> bool:
     """处理登录页的 Cloudflare Turnstile。
 
@@ -1740,8 +1802,10 @@ def handle_turnstile(sb, on_reload=None) -> bool:
     # 窗口 id 和位置都不保证还是上次那个。
     _reset_window_cache()
     _CALIBRATED_OFFSET = _calibrate_screen_offset(sb)
-    click = _xdotool_click
+    click = _detached_turnstile_click
+    detached = True
     if _CALIBRATED_OFFSET is None:
+        detached = False   # CDP 点击本身就要驱动在线
         print("⚠️ OS 级点击送不进浏览器，改用 CDP 合成事件兜底"
               "（Turnstile 对合成事件一向不买账，成功率低）")
         click = _cdp_click
@@ -1761,7 +1825,11 @@ def handle_turnstile(sb, on_reload=None) -> bool:
 
         # managed / 隐形模式可能自动放行，先等一会儿，避免多余点击
         print("⏳ 等待 Turnstile 自动通过...")
-        if _wait_turnstile_solved(sb, 12, f"自动通过，第 {round_num + 1} 轮"):
+        auto_poll = 12
+        if detached:
+            _detached(sb, None, _TS_DETACHED_AUTO_WAIT)
+            auto_poll = 2
+        if _wait_turnstile_solved(sb, auto_poll, f"自动通过，第 {round_num + 1} 轮"):
             return True
         if not box:
             continue
@@ -1774,7 +1842,9 @@ def handle_turnstile(sb, on_reload=None) -> bool:
             # 模拟人类操作：点击后短暂停顿，让浏览器处理事件
             time.sleep(0.5 + (time.time() % 1) * 0.3)
 
-            if _wait_turnstile_solved(sb, 15, "xdotool 点击"):
+            # 断连点击已经在断连状态下等过 _TS_DETACHED_SETTLE 秒
+            poll = 15 - _TS_DETACHED_SETTLE if detached else 15
+            if _wait_turnstile_solved(sb, poll, "xdotool 点击"):
                 return True
 
             # 最后一次就不用再 reset 了 —— 紧接着要么重载页面，要么收摊
