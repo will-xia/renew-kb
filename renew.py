@@ -748,6 +748,15 @@ def _save_node_stats(stats: dict):
         print(f"⚠️ 节点战绩保存失败（不影响本次运行）: {e}")
 
 
+def _fail_streak(entry: dict) -> int:
+    """最近一次成功之后连续失败了几次
+
+    旧格式的记录没有 streak，而且 ok 里混着 cookies 登录的次数，不可信，
+    所以只要失败过就按「最近在失败」算。
+    """
+    return entry.get("streak", entry.get("fail", 0))
+
+
 def record_node_result(name, ok: bool):
     """记下某个节点这次登录成没成
 
@@ -761,7 +770,9 @@ def record_node_result(name, ok: bool):
     if ok:
         entry["ok"] = entry.get("ok", 0) + 1
         entry["last_ok"] = int(time.time())
+        entry["streak"] = 0
     else:
+        entry["streak"] = _fail_streak(entry) + 1
         entry["fail"] = entry.get("fail", 0) + 1
     stats[name] = entry
     if not ok and entry["fail"] - entry["ok"] >= _NODE_FORGET_AFTER:
@@ -776,7 +787,9 @@ def prefer_known_good_nodes(pool: list, stats=None) -> list:
     是常事），记住的名字不一定还存在，更不一定还测得通。
 
     没有任何命中时原样返回 —— 第一次跑、或订阅整个换掉时，不该有任何
-    行为变化。战绩净负的也不提: 那说明它更可能是个坏节点。
+    行为变化。最近一次就没过的也不提，不管以前赢过多少次: 出口 IP 的口碑
+    会变，151.241.19.36 就靠旧战绩在 3 次运行里都排第一，次次白点 8 下。
+    不提只是回到随机的那堆里，之后再过一次就又会被提上来。
     """
     if stats is None:
         stats = _load_node_stats()
@@ -784,7 +797,7 @@ def prefer_known_good_nodes(pool: list, stats=None) -> list:
     scored = []
     for name in pool:
         s = stats.get(name)
-        if not isinstance(s, dict) or s.get("ok", 0) <= s.get("fail", 0):
+        if not isinstance(s, dict) or not s.get("ok", 0) or _fail_streak(s):
             continue
         scored.append((s.get("last_ok", 0), s.get("ok", 0), name))
     if not scored:
@@ -1864,10 +1877,18 @@ def handle_turnstile(sb, on_reload=None) -> bool:
 _LOGIN_UNREACHABLE_POLLS = 5
 
 
+# 最近一次 login() 是不是靠 cookies 进去的。节点战绩只认真正过了 Turnstile 的:
+# cookies 登录说明不了出口 IP 过不过得去。
+_LOGIN_VIA_COOKIES = False
+
+
 def login(sb, email: str, password: str) -> bool:
+    global _LOGIN_VIA_COOKIES
+    _LOGIN_VIA_COOKIES = False
     # 尝试使用已保存的 cookies 跳过登录（跳过 Turnstile）
     print("🔍 检查已保存的 cookies...")
     if _load_cookies(sb, email):
+        _LOGIN_VIA_COOKIES = True
         print(f"✅ 使用 cookies 跳过登录（跳过 Turnstile）")
         return True
 
@@ -2635,8 +2656,10 @@ def main():
 
                         if login_ok:
                             known_good_node = node_name
-                            # 记进跨运行的战绩，下次运行优先从这些里挑
-                            record_node_result(node_name, True)
+                            # 记进跨运行的战绩，下次运行优先从这些里挑。
+                            # cookies 登录没碰 Turnstile，不算这个节点的功劳
+                            if not _LOGIN_VIA_COOKIES:
+                                record_node_result(node_name, True)
                             return status
             except AttemptTimeout as e:
                 print(f"  ⏱️ {e}")

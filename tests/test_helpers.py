@@ -954,6 +954,35 @@ class TestNodeStats(unittest.TestCase):
         self.assertEqual(renew.prefer_known_good_nodes(["a", "flaky"]),
                          ["a", "flaky"])
 
+    def test_recent_failure_outweighs_many_old_wins(self):
+        """赢过再多次，最近没过就不该再排第一"""
+        for _ in range(5):
+            renew.record_node_result("NL", True)
+        renew.record_node_result("NL", False)
+        renew.record_node_result("DE", True)
+        self.assertEqual(renew.prefer_known_good_nodes(["NL", "a", "DE"]),
+                         ["DE", "NL", "a"])
+
+    def test_passing_again_restores_the_promotion(self):
+        for ok in (True, False, False, True):
+            renew.record_node_result("NL", ok)
+        self.assertEqual(renew.prefer_known_good_nodes(["a", "NL"]), ["NL", "a"])
+
+    def test_old_format_entry_with_failures_is_not_promoted(self):
+        """缓存里现有的记录没有 streak，ok 又被 cookies 登录刷高过"""
+        stats = {"NL": {"ok": 9, "fail": 2, "last_ok": 200},
+                 "DE": {"ok": 1, "fail": 0, "last_ok": 100}}
+        self.assertEqual(
+            renew.prefer_known_good_nodes(["NL", "a", "DE"], stats),
+            ["DE", "NL", "a"])
+
+    def test_cookie_login_is_flagged(self):
+        """cookies 登录要能和真过 Turnstile 区分开，main 靠它决定记不记战绩"""
+        patch_renew(self, _LOGIN_VIA_COOKIES=False,
+                    _load_cookies=lambda sb, email: True)
+        self.assertTrue(renew.login(object(), "a@b.c", "x"))
+        self.assertTrue(renew._LOGIN_VIA_COOKIES)
+
     def test_forgets_a_node_that_keeps_losing(self):
         for _ in range(renew._NODE_FORGET_AFTER):
             renew.record_node_result("dead", False)
