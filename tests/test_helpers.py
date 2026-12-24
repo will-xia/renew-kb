@@ -15,6 +15,7 @@
 
 import contextlib
 import io
+import json
 import os
 import sys
 import tempfile
@@ -1206,6 +1207,7 @@ class FakeSB:
         self.url = url
         self.title = title
         self.get_error = get_error
+        self.fresh_cookies = [{"name": "session", "value": "new"}]
         self.added = []
         self.illegal_calls = []
 
@@ -1229,6 +1231,10 @@ class FakeSB:
     def get_title(self):
         self._guard("get_title")
         return self.title
+
+    def get_cookies(self):
+        self._guard("get_cookies")
+        return self.fresh_cookies
 
 
 class TestLoadCookies(unittest.TestCase):
@@ -1257,6 +1263,46 @@ class TestLoadCookies(unittest.TestCase):
         sb = FakeSB(url="https://dashboard.katabump.com/", title="Dashboard | Katabump")
         self.assertTrue(renew._load_cookies(sb, self.EMAIL))
         self.assertEqual(len(sb.added), 1)
+
+    def _saved(self):
+        with open(self.path) as f:
+            return json.load(f)
+
+    def test_cookie_login_saves_fresh_cookies(self):
+        sb = FakeSB(url=renew.BASE_URL + "/dashboard")
+        self.assertTrue(renew._load_cookies(sb, self.EMAIL))
+        self.assertEqual(self._saved(), sb.fresh_cookies)
+        self.assertEqual(os.listdir(renew.COOKIES_DIR),
+                         [os.path.basename(self.path)], "临时文件没清掉")
+
+    def test_failed_save_keeps_old_cookies(self):
+        """取不到新 cookies、或写到一半出错，旧的都得留着"""
+        sb = FakeSB(url=renew.BASE_URL + "/dashboard")
+        for bad in ([], [{"name": "session", "value": object()}]):
+            sb.fresh_cookies = bad
+            renew._save_cookies(sb, self.EMAIL)
+            self.assertEqual(self._saved()[0]["value"], "abc")
+
+    def test_saves_again_after_renewal_but_not_when_it_fails(self):
+        saves = []
+        patch_renew(self, login=lambda *a: True,
+                    _save_cookies=lambda sb, email: saves.append(email),
+                    renew_server=lambda sb, email: "skip")
+        user = {"username": self.EMAIL, "password": "x"}
+        self.assertEqual(renew.process_account(FakeSB(), user), (True, "skip"))
+        self.assertEqual(saves, [self.EMAIL])
+        patch_renew(self, renew_server=mock.Mock(
+            side_effect=renew.RenewError("boom")))
+        with self.assertRaises(renew.RenewError):
+            renew.process_account(FakeSB(), user)
+        self.assertEqual(saves, [self.EMAIL])
+
+    def test_remember_me_problems_do_not_break_login(self):
+        for js in (mock.Mock(return_value=None),
+                   mock.Mock(side_effect=RuntimeError("x"))):
+            patch_renew(self, _js=js)
+            renew._tick_remember_me(object())
+            js.assert_called_once()
 
     def test_keeps_file_when_site_unreachable(self):
         # 出口节点打不开站点 ≠ 会话过期。删掉的话下次重试就只能硬闯 Turnstile

@@ -865,16 +865,30 @@ def _cookies_path(email: str) -> str:
     return os.path.join(COOKIES_DIR, f"{local}-{digest}.json")
 
 
+def _cookie_lifetime(cookies: list) -> str:
+    """最长的 cookie 还能活多久，给日志用（只报时长，不报名字和值）"""
+    expiries = [c["expiry"] for c in cookies if c.get("expiry")]
+    if not expiries:
+        return "（全是会话 cookie，没有过期时间）"
+    return f"（最长 {(max(expiries) - time.time()) / 86400:.1f} 天后过期）"
+
+
 def _save_cookies(sb, email: str):
     """Save browser cookies to disk for future cookie-based authentication"""
     try:
         os.makedirs(COOKIES_DIR, exist_ok=True)
+        # 断连时 get_cookies 会走 CDP 通道，返回格式不保证能喂回 add_cookie
+        _ensure_connected(sb, quiet=True)
         cookies = sb.get_cookies()
         if cookies:
             path = _cookies_path(email)
-            with open(path, "w") as f:
+            # 先写临时文件再替换: 现在会覆盖还能用的旧 cookies，
+            # 写到一半被超时打断不能把旧的也毁掉
+            tmp = path + ".tmp"
+            with open(tmp, "w") as f:
                 json.dump(cookies, f)
-            print(f"  💾 Cookies 已保存到 {path}")
+            os.replace(tmp, path)
+            print(f"  💾 Cookies 已保存到 {path}{_cookie_lifetime(cookies)}")
     except Exception as e:
         print(f"  ⚠️ 保存 cookies 失败: {e}")
 
@@ -948,6 +962,8 @@ def _load_cookies(sb, email: str) -> bool:
     if (url.startswith(f"{BASE_URL.lower()}/dashboard")
             or "dashboard | katabump" in title):
         print("  ✅ 使用已保存的 cookies 登录（跳过 Turnstile）")
+        # 站点可能在这次访问里顺延了有效期或换发了新值，存最新的
+        _save_cookies(sb, email)
         return True
 
     # 站点确实打开了却没进 dashboard → 会话真的过期了，删掉省得下次白试
@@ -1877,6 +1893,26 @@ def handle_turnstile(sb, on_reload=None) -> bool:
 _LOGIN_UNREACHABLE_POLLS = 5
 
 
+_REMEMBER_ME_JS = """
+(function(){
+    var c = document.querySelector('input[type="checkbox"][name="remember"]');
+    if (!c) return null;
+    if (!c.checked) c.click();
+    return c.checked;
+})()
+"""
+
+
+def _tick_remember_me(sb):
+    """勾上 Remember me，争取更长的会话。勾不上不影响登录，只提示。"""
+    try:
+        ticked = _js(sb, _REMEMBER_ME_JS)
+    except Exception as e:
+        print(f"⚠️ 勾选 Remember me 异常: {e}")
+        return
+    print("☑️ 已勾选 Remember me" if ticked else "⚠️ Remember me 没勾上（找不到或点不动）")
+
+
 # 最近一次 login() 是不是靠 cookies 进去的。节点战绩只认真正过了 Turnstile 的:
 # cookies 登录说明不了出口 IP 过不过得去。
 _LOGIN_VIA_COOKIES = False
@@ -1955,6 +1991,7 @@ def login(sb, email: str, password: str) -> bool:
         time.sleep(0.3)
         print("🔑 填写密码...")
         js_fill_input(sb, 'input[name="password"]', password)
+        _tick_remember_me(sb)
         time.sleep(1)
 
     _fill_credentials()
@@ -2496,7 +2533,11 @@ def process_account(sb, user):
         print(f"\n❌ 账号 {email} 登录失败。")
         return False, ""
 
-    return True, renew_server(sb, email=email)
+    status = renew_server(sb, email=email)
+    # 续期流程里又访问了好几个页面，收尾再存一次最新的 cookies。
+    # 流程抛异常时走不到这里，不会拿坏会话覆盖好的。
+    _save_cookies(sb, email)
+    return True, status
 
 
 def main():
